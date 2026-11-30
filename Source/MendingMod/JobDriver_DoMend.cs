@@ -169,9 +169,15 @@ namespace MendingMod
 
             IntVec3 foundCell = IntVec3.Invalid;
             if (job.bill.GetStoreMode() == BillStoreModeDefOf.BestStockpile)
+            {
                 StoreUtility.TryFindBestBetterStoreCellFor(mendTarget, actor, actor.Map, StoragePriority.Unstored, actor.Faction, out foundCell);
+            }
             else if (job.bill.GetStoreMode() == BillStoreModeDefOf.SpecificStockpile)
-                StoreUtility.TryFindBestBetterStoreCellForIn(mendTarget, actor, actor.Map, StoragePriority.Unstored, actor.Faction, job.bill.GetSlotGroup(), out foundCell);
+            {
+                var slotGroup = job.bill.GetSlotGroup();
+                if (slotGroup != null)
+                    StoreUtility.TryFindBestBetterStoreCellForIn(mendTarget, actor, actor.Map, StoragePriority.Unstored, actor.Faction, slotGroup, out foundCell);
+            }
 
             // No stockpile will take it (or it can't be picked up): vanilla falls back to dropping
             // the product at the worker's feet rather than abandoning it, and without this the
