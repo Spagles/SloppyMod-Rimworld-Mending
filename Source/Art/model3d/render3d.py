@@ -1,0 +1,320 @@
+"""Shared Blender pipeline for the 3D-modelled building sprites.
+
+Run the building scripts with a Python that has the `bpy` module (pip install bpy==4.2.0,
+Python 3.11) - no Blender install or display is needed:
+
+    python3 Source/Art/model3d/build_all.py
+
+Conventions
+-----------
+* One Blender unit is one RimWorld cell. +X is east, +Y is north, +Z is up.
+* RimWorld draws buildings in a mild oblique view: tops keep their footprint size and the
+  south-facing sides show below them. That is done here as a SHEAR, not a tilted camera:
+  every vertex moves north by K * height and the camera looks straight down. A tilted camera
+  would squash the top faces, so a 3x1 bench would no longer fill its 3x1 footprint.
+* `ref_height` is the height that lands exactly on the footprint (a bench's worktop, the
+  repair centre's port rails). Anything taller leans north of it, anything lower south.
+* Colours that the C# or a checker samples (port rails, chevrons) are EMISSION materials, so
+  the light does not shift them: what is written here is what is in the PNG.
+* The outer silhouette gets a dark outline in post, the way RimWorld's sprites have one.
+"""
+import math
+import os
+
+import bpy
+import bmesh
+import numpy as np
+from mathutils import Vector
+
+K = 0.25            # northward lean per unit of height (the oblique)
+OUTLINE = (24, 24, 24)
+
+
+# ----------------------------------------------------------------- scene
+
+def reset():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = 'CYCLES'
+    scene.cycles.device = 'CPU'
+    scene.cycles.samples = 48
+    scene.cycles.use_denoising = True
+    scene.cycles.max_bounces = 4
+    scene.render.film_transparent = True
+    scene.view_settings.view_transform = 'Standard'
+    scene.view_settings.look = 'None'
+    scene.render.image_settings.file_format = 'PNG'
+    scene.render.image_settings.color_mode = 'RGBA'
+
+    world = bpy.data.worlds.new('World')
+    scene.world = world
+    world.use_nodes = True
+    bg = world.node_tree.nodes['Background']
+    bg.inputs['Color'].default_value = (0.62, 0.64, 0.68, 1)
+    bg.inputs['Strength'].default_value = 0.55
+
+    # Key light from the upper left, as RimWorld's own sprites are shaded.
+    sun = bpy.data.lights.new('Sun', 'SUN')
+    sun.energy = 3.2
+    sun.angle = math.radians(12)
+    obj = bpy.data.objects.new('Sun', sun)
+    scene.collection.objects.link(obj)
+    obj.rotation_euler = (math.radians(-40), math.radians(-28), 0)
+    return scene
+
+
+# ----------------------------------------------------------------- materials
+
+_mats = {}
+
+
+def mat(name, color, rough=0.55, metal=0.0, emit=False):
+    """A material; `color` is 0-255 sRGB. Cached by name."""
+    if name in _mats:
+        return _mats[name]
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new('ShaderNodeOutputMaterial')
+    lin = tuple(srgb_to_lin(c / 255.0) for c in color) + (1.0,)
+    if emit:
+        sh = nt.nodes.new('ShaderNodeEmission')
+        sh.inputs['Color'].default_value = lin
+        sh.inputs['Strength'].default_value = 1.0
+        nt.links.new(sh.outputs[0], out.inputs['Surface'])
+    else:
+        sh = nt.nodes.new('ShaderNodeBsdfPrincipled')
+        sh.inputs['Base Color'].default_value = lin
+        sh.inputs['Roughness'].default_value = rough
+        sh.inputs['Metallic'].default_value = metal
+        nt.links.new(sh.outputs[0], out.inputs['Surface'])
+    m['stuff'] = 0
+    _mats[name] = m
+    return m
+
+
+def stuff_mat(name='stuff', color=(205, 205, 205), rough=0.6):
+    """The part of a stuffable building that takes the material's colour: rendered light grey
+    (RimWorld multiplies it by the stuff colour) and red in the mask."""
+    m = mat(name, color, rough)
+    m['stuff'] = 1
+    return m
+
+
+def srgb_to_lin(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+# ----------------------------------------------------------------- primitives
+
+def _link(obj, material):
+    bpy.context.scene.collection.objects.link(obj)
+    if material is not None:
+        obj.data.materials.append(material)
+    return obj
+
+
+def box(x0, y0, z0, x1, y1, z1, material, bevel=0.0, name='box'):
+    """An axis-aligned box from corner to corner, optionally with rounded edges."""
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    for v in bm.verts:
+        v.co.x = x0 + (v.co.x + 0.5) * (x1 - x0)
+        v.co.y = y0 + (v.co.y + 0.5) * (y1 - y0)
+        v.co.z = z0 + (v.co.z + 0.5) * (z1 - z0)
+    if bevel > 0:
+        bmesh.ops.bevel(bm, geom=list(bm.edges), offset=bevel, segments=3, affect='EDGES', profile=0.5)
+    bm.to_mesh(me)
+    bm.free()
+    for p in me.polygons:
+        p.use_smooth = bevel > 0
+    return _link(bpy.data.objects.new(name, me), material)
+
+
+def cyl(cx, cy, z0, z1, r, material, seg=32, name='cyl', bevel=0.0, axis='Z'):
+    """A cylinder standing on z0 (axis Z) or lying along X / Y centred at height (z0+z1)/2
+    with radius r - for a lying one z0/z1 give the extent along its axis instead."""
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, segments=seg, radius1=r, radius2=r, depth=1.0)
+    if bevel > 0:
+        bmesh.ops.bevel(bm, geom=[e for e in bm.edges if len(e.link_faces) == 2 and
+                                  abs(e.link_faces[0].normal.z) > 0.9 or
+                                  (len(e.link_faces) == 2 and abs(e.link_faces[1].normal.z) > 0.9)],
+                        offset=bevel, segments=2, affect='EDGES', profile=0.5)
+    for v in bm.verts:
+        z = v.co.z + 0.5
+        if axis == 'Z':
+            v.co = Vector((cx + v.co.x, cy + v.co.y, z0 + z * (z1 - z0)))
+        elif axis == 'X':
+            v.co = Vector((z0 + z * (z1 - z0), cx + v.co.y, cy + v.co.x))
+        else:
+            v.co = Vector((cx + v.co.x, z0 + z * (z1 - z0), cy + v.co.y))
+    bm.to_mesh(me)
+    bm.free()
+    for p in me.polygons:
+        p.use_smooth = abs(p.normal.dot(Vector((0, 0, 1) if axis == 'Z' else (1, 0, 0) if axis == 'X' else (0, 1, 0)))) < 0.9
+    return _link(bpy.data.objects.new(name, me), material)
+
+
+def prism(points, z0, z1, material, name='prism'):
+    """A vertical extrusion of a 2D polygon (counter-clockwise points)."""
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bottom = [bm.verts.new((x, y, z0)) for x, y in points]
+    top = [bm.verts.new((x, y, z1)) for x, y in points]
+    bm.faces.new(list(reversed(bottom)))
+    bm.faces.new(top)
+    n = len(points)
+    for i in range(n):
+        j = (i + 1) % n
+        bm.faces.new((bottom[i], bottom[j], top[j], top[i]))
+    bm.normal_update()
+    bm.to_mesh(me)
+    bm.free()
+    return _link(bpy.data.objects.new(name, me), material)
+
+
+def torus(cx, cy, z, R, r, material, name='torus'):
+    bpy.ops.mesh.primitive_torus_add(major_radius=R, minor_radius=r, location=(cx, cy, z),
+                                     major_segments=32, minor_segments=12)
+    obj = bpy.context.active_object
+    obj.name = name
+    obj.data.materials.append(material)
+    for p in obj.data.polygons:
+        p.use_smooth = True
+    return obj
+
+
+# ----------------------------------------------------------------- render
+
+def _bake_transforms():
+    bpy.context.view_layer.update()
+    for obj in bpy.context.scene.objects:
+        if obj.type != 'MESH':
+            continue
+        mw = obj.matrix_world.copy()
+        obj.data.transform(mw)
+        obj.matrix_world.identity()
+
+
+def rotate_all(quarter_turns_cw, cx, cy):
+    """Turn every mesh about (cx, cy) by quarter turns CLOCKWISE seen from above."""
+    if quarter_turns_cw % 4 == 0:
+        return
+    _bake_transforms()
+    a = -math.pi / 2 * quarter_turns_cw
+    ca, sa = math.cos(a), math.sin(a)
+    for obj in bpy.context.scene.objects:
+        if obj.type != 'MESH':
+            continue
+        for v in obj.data.vertices:
+            x, y = v.co.x - cx, v.co.y - cy
+            v.co.x = cx + x * ca - y * sa
+            v.co.y = cy + x * sa + y * ca
+
+
+def shear_all():
+    _bake_transforms()
+    for obj in bpy.context.scene.objects:
+        if obj.type != 'MESH':
+            continue
+        for v in obj.data.vertices:
+            v.co.y += K * v.co.z
+        obj.data.update()
+
+
+def camera(cx, cy, draw_w, draw_h, ref_height, px_per_cell, supersample=2):
+    """Straight-down orthographic camera over a draw_w x draw_h cell canvas centred on the
+    footprint centre (cx, cy), with `ref_height` landing on the footprint."""
+    scene = bpy.context.scene
+    cam = bpy.data.cameras.new('Cam')
+    cam.type = 'ORTHO'
+    cam.ortho_scale = max(draw_w, draw_h)
+    cam.clip_end = 200
+    obj = bpy.data.objects.new('Cam', cam)
+    scene.collection.objects.link(obj)
+    obj.location = (cx, cy + K * ref_height, 50)
+    scene.camera = obj
+    scene.render.resolution_x = int(round(draw_w * px_per_cell * supersample))
+    scene.render.resolution_y = int(round(draw_h * px_per_cell * supersample))
+    scene.render.resolution_percentage = 100
+    return obj
+
+
+def render_to(path):
+    bpy.context.scene.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+
+
+def mask_pass():
+    """Swap every material for flat red (stuff) or black (everything else)."""
+    red = mat('_mask_red', (255, 0, 0), emit=True)
+    black = mat('_mask_black', (0, 0, 0), emit=True)
+    for obj in bpy.context.scene.objects:
+        if obj.type != 'MESH':
+            continue
+        for i, m in enumerate(obj.data.materials):
+            obj.data.materials[i] = red if (m is not None and m.get('stuff', 0)) else black
+    scene = bpy.context.scene
+    scene.cycles.samples = 8
+    scene.cycles.use_denoising = False
+
+
+# ----------------------------------------------------------------- post
+
+def finish(raw_path, out_path, supersample=2, outline_px=3, mask=False):
+    """Downsample the supersampled render and draw the dark outline round the silhouette."""
+    from PIL import Image, ImageFilter
+    im = Image.open(raw_path).convert('RGBA')
+    w, h = im.size
+    small = im.resize((w // supersample, h // supersample), Image.LANCZOS)
+    if mask:
+        a = np.asarray(small).astype(np.float32)
+        rgb = np.where(a[..., :1] > 127, [255, 0, 0], [0, 0, 0]).astype(np.uint8)
+        out = np.dstack([rgb, np.full(a.shape[:2], 255, np.uint8)])
+        Image.fromarray(out, 'RGBA').save(out_path)
+        return
+    if outline_px > 0:
+        alpha = small.split()[3]
+        solid = alpha.point(lambda v: 255 if v > 90 else 0)
+        grown = solid.filter(ImageFilter.MaxFilter(outline_px * 2 + 1))
+        grown = grown.filter(ImageFilter.GaussianBlur(0.6))
+        ring = Image.new('RGBA', small.size, OUTLINE + (0,))
+        ring.putalpha(grown)
+        ring.alpha_composite(small)
+        small = ring
+    small.save(out_path)
+
+
+def render_building(build, out_base, draw_w, draw_h, fp_w, fp_h, ref_height, px_per_cell,
+                    rotations, supersample=2, outline_px=3, masks=False, tmp='/tmp', samples=None):
+    """Build the model once per rotation and render it.
+
+    `build()` makes the model with its footprint from (0,0) to (fp_w, fp_h), facing north.
+    `rotations` maps a file suffix (north/east/south) to quarter turns clockwise. East's
+    canvas is the north canvas turned on its side.
+    """
+    written = []
+    for suffix, turns in rotations.items():
+        for want_mask in ([False, True] if masks else [False]):
+            reset()
+            _mats.clear()
+            if samples:
+                bpy.context.scene.cycles.samples = samples
+            build()
+            rotate_all(turns, fp_w / 2, fp_h / 2)
+            shear_all()
+            odd = turns % 2 == 1
+            cw, ch = (draw_h, draw_w) if odd else (draw_w, draw_h)
+            camera(fp_w / 2, fp_h / 2, cw, ch, ref_height, px_per_cell, supersample)
+            if want_mask:
+                mask_pass()
+            raw = os.path.join(tmp, f'raw_{os.path.basename(out_base)}_{suffix or "single"}{"m" if want_mask else ""}.png')
+            render_to(raw)
+            out = f'{out_base}_{suffix}{"m" if want_mask else ""}.png' if suffix else f'{out_base}.png'
+            finish(raw, out, supersample, outline_px, mask=want_mask)
+            written.append(out)
+    return written

@@ -1,4 +1,38 @@
-# Bench artwork
+# Building artwork
+
+## Current: 3D models (`model3d/`)
+
+Every building sprite - both mending stations, the industrial repair center and the feed
+port - is now a 3D model rendered with Blender's Cycles, not drawn in code. Run it with any
+Python 3.11 that has the `bpy` module (`pip install bpy==4.2.0`); no Blender install or
+display is needed:
+
+```sh
+python3 Source/Art/model3d/build_all.py          # everything
+python3 Source/Art/model3d/build_benches3d.py    # benches only (art + stuff masks)
+python3 Source/Art/model3d/build_repair_center3d.py
+python3 Source/Art/verify_spots.py flipped       # after any repair-center change
+```
+
+* `render3d.py` - the shared pipeline: one Blender unit is one cell, +Y north. RimWorld's
+  oblique view is a SHEAR (every vertex moves north by `K` x height) under a straight-down
+  orthographic camera, so tops keep their footprint size and south faces show below them. A
+  tilted camera would squash the tops. Each building names a `ref_height` that lands exactly
+  on the footprint (worktop, port rails). The silhouette outline is added in post.
+* Stuffable parts use `stuff_mat()`: light grey in the art, red in the mask (a second, flat
+  render pass); everything else is black in the mask. Masks keep the `_northm` naming.
+* Colours a checker samples (the repair center's port rails and chevrons) are emission
+  materials, so the light cannot shift them.
+* Rotations are real renders of the turned model: the repair center's east and south, the
+  benches' east. Bench south stays a copy of north (worker side toward the camera).
+* `before_after.png` compares the old code-drawn sprites with the 3D ones.
+
+The layout rules below (bay positions, spot colours, orientation, drawSize) still apply; the
+scripts further down are the earlier code-drawn pipeline, kept for reference.
+
+---
+
+## Earlier: code-drawn benches
 
 The two bench sprites are built from the PSDs here rather than painted as finished
 PNGs, so the layout can be regenerated whenever the footprint or the tool set changes.
